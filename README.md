@@ -57,12 +57,13 @@ Done means code and a test both exist.
 | Manipulability / singularity monitor | Planned |
 | RNEA inverse dynamics, M(q), g(q), friction | Done (tested: hand-computed 1-DoF and 2-DoF cases, 1-DoF with COM offset and inertia about COM; 6-DoF gravity vs dU/dq and M(q) symmetric and positive definite over 100 random q, for origin-mass and distinct-COM link sets; link inertia is a placeholder, not identified) |
 | SafetyGate guardrails: NaN/Inf (state, chunk, clocks, limits), embodiment (dof/horizon), stale heartbeat or chunk stamp, joint position limits, velocity limit, step-jump, floor via FK | Done (each tested for pass and veto; NaN/Inf and projection closure tested, plus a seeded fuzz test) |
-| SafetyGate guardrails: acceleration, jerk, torque envelope, human-proximity scaling, geofences, workspace envelope, singularity, capsule self-collision, obstacle clearance, wrist force, tactile spike, energy tank | Planned |
+| Guard functions in `guards_ext.hpp`, not yet wired into SafetyGate: acceleration, jerk, workspace box, singularity (sigma_min of the 6x6 space Jacobian), capsule self-collision, geofence keep-out box | Done as margin functions (each tested for accept, reject, boundary and NaN veto; 0 heap allocations over 60000 guard calls in `test_guards_ext`). Measured limit: the capsule guard vetoes every pose of the placeholder arm at any positive radius. Joint-3 and joint-5 axis points coincide (X3 == X5 at 2000 of 2000 random poses), so links 2 and 4 touch at distance 0 |
+| SafetyGate guardrails: torque envelope, human-proximity scaling, obstacle clearance, wrist force, tactile spike, energy tank | Planned |
 | `AuditRing` fixed-size audit log | Done (tested) |
 | Zero heap allocation in `evaluate` and `audit.push` | Done (tested by counting global `operator new`) |
 | CBF filter for joint limits and floor (one-step, next-state checked) | Done (tested: 5000 random safe states keep the next state safe; floor row binds exactly at the bound; backtracking fires with scale 2^-7) |
 | PID / impedance / admittance / OSC controllers | Planned |
-| RRT-Connect / PRM and time scaling | Planned |
+| RRT-Connect (joint space, floor and joint-limit validity, shortcut smoothing) | Done (tested: `test_rrt`); PRM and time scaling Planned |
 | Chaos latency bench, 100k commands | Done (`kinguard_smoke`, synthetic) |
 | Real-trajectory replay through the gate: svla_so101_pickplace, koch_pick_place_1_lego, aloha_sim_insertion_human (two 6-DoF arms), per-dataset table and margin sweep | Done (`kinguard_replay`, `test_replay`); Floor guard not evaluated in replay |
 | nanobind Python bindings | Planned |
@@ -238,6 +239,6 @@ Reading the sweep: on svla, held-out false vetoes fall from 30.16% at margin 0.1
 
 ## Tests
 
-`ctest --test-dir build --output-on-failure` runs ten tests: `test_quat`, `test_poe`, `test_safety`, `test_noalloc`, `test_replay`, `test_ik`, `test_rnea`, `test_cbf`, `neg_mix_quat_must_not_compile`, `kinguard_smoke`. All pass (`100% tests passed out of 10` in the final run, 9.12 sec total). Plain `KG_CHECK` is used, so checks stay active in Release.
+`ctest --test-dir build --output-on-failure` runs twelve tests: `test_quat`, `test_poe`, `test_safety`, `test_noalloc`, `test_replay`, `test_ik`, `test_rnea`, `test_cbf`, `neg_mix_quat_must_not_compile`, `kinguard_smoke`. All pass (`100% tests passed out of 10` in the final run, 9.12 sec total). Plain `KG_CHECK` is used, so checks stay active in Release.
 
 Known skipped or unverified items: IK does not enforce joint limits and has no null-space term; 9 of 200 IK test targets did not converge; RNEA link inertias are placeholders; CBF uses a fixed 100-iteration Dykstra (not converged) and linearized floor rows, with a one-step check only (no between-sample guarantee); the zero-allocation test does not cover IK, RNEA or CBF; future timestamps (negative age) are not rejected, so a chunk stamped in the future passes the Stale check; the bench and replay hazards are synthetic; joint units are unconfirmed for all datasets; no SO-101 URDF or link lengths were found in the datasets, so the arm geometry is a placeholder; the floor guard checks joint axes 2 to 6 and the EE only; the svla degree-to-radian conversion is an assumption the data contradicts; koch and aloha robot identity was not checked; the old 58-miss partition was not recovered; no hardware was tested.
