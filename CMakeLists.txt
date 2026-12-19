@@ -41,6 +41,9 @@ kg_add_test(test_poe tests/test_poe.cpp)
 kg_add_test(test_safety tests/test_safety.cpp)
 kg_add_test(test_noalloc tests/test_noalloc.cpp)
 kg_add_test(test_replay tests/test_replay.cpp)
+kg_add_test(test_ik tests/test_ik.cpp)
+kg_add_test(test_rnea tests/test_rnea.cpp)
+kg_add_test(test_cbf tests/test_cbf.cpp)
 target_include_directories(test_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
 # Must fail to compile: mixing QuatWxyz and QuatXyzw is a type error.

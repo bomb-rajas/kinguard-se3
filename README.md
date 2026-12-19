@@ -16,7 +16,7 @@ flowchart LR
     class C,H planned;
 ```
 
-Implemented: `SafetyGate`, `AuditRing`, PoE/DH kinematics, quaternion and SO(3) types. Planned: the executor side (`C`, `H`) and everything in the checklist below marked planned.
+Implemented: `SafetyGate`, `AuditRing`, PoE/DH kinematics, quaternion and SO(3) types, damped-least-squares IK, RNEA inverse dynamics, and a one-step CBF filter for joint limits and the floor. Planned: the executor side (`C`, `H`) and everything in the checklist below marked planned.
 
 ## Quickstart
 
@@ -53,14 +53,14 @@ Done means code and a test both exist.
 | PoE FK and DH FK, nominal 6-DoF arm | Done (hand-computed absolute poses, plus PoE vs DH over 1000 random q) |
 | Franka Panda 7-DoF, bimanual models | Planned |
 | Geometric Jacobian with finite-difference check | Done (space Jacobian, tested against central differences at 50 random q) |
-| Damped-least-squares IK with null space | Planned |
+| Damped-least-squares IK (null-space term not built: the 6-DoF arm is not redundant) | Done (tested: FK round-trip, 191 of 200 random targets converged, worst converged pose error 1.122e-09) |
 | Manipulability / singularity monitor | Planned |
-| RNEA inverse dynamics, M(q), g(q), friction | Planned |
+| RNEA inverse dynamics, M(q), g(q), friction | Done (tested: hand-computed 1-DoF and 2-DoF cases, 1-DoF with COM offset and inertia about COM; 6-DoF gravity vs dU/dq and M(q) symmetric and positive definite over 100 random q, for origin-mass and distinct-COM link sets; link inertia is a placeholder, not identified) |
 | SafetyGate guardrails: NaN/Inf (state, chunk, clocks, limits), embodiment (dof/horizon), stale heartbeat or chunk stamp, joint position limits, velocity limit, step-jump, floor via FK | Done (each tested for pass and veto; NaN/Inf and projection closure tested, plus a seeded fuzz test) |
 | SafetyGate guardrails: acceleration, jerk, torque envelope, human-proximity scaling, geofences, workspace envelope, singularity, capsule self-collision, obstacle clearance, wrist force, tactile spike, energy tank | Planned |
 | `AuditRing` fixed-size audit log | Done (tested) |
 | Zero heap allocation in `evaluate` and `audit.push` | Done (tested by counting global `operator new`) |
-| CBF projector | Planned |
+| CBF filter for joint limits and floor (one-step, next-state checked) | Done (tested: 5000 random safe states keep the next state safe; floor row binds exactly at the bound; backtracking fires with scale 2^-7) |
 | PID / impedance / admittance / OSC controllers | Planned |
 | RRT-Connect / PRM and time scaling | Planned |
 | Chaos latency bench, 100k commands | Done (`kinguard_smoke`, synthetic) |
@@ -150,7 +150,7 @@ The exporter writes `data/<name>.csv` and `data/manifest.csv` (name, csv, fps, d
 **How to run** (from the repo root):
 
 ```sh
-/Users/pimp_juice/Documents/Miko/symbiont-data/.venv/bin/python scripts/export_trajectories.py   # writes data/*.csv and data/manifest.csv
+python scripts/export_trajectories.py   # writes data/*.csv and data/manifest.csv
 ./build/kinguard_replay                                                                          # per-dataset replay + injection + margin sweep
 ```
 
@@ -238,6 +238,6 @@ Reading the sweep: on svla, held-out false vetoes fall from 30.16% at margin 0.1
 
 ## Tests
 
-`ctest --test-dir build --output-on-failure` runs seven tests: `test_quat`, `test_poe`, `test_safety`, `test_noalloc`, `test_replay`, `neg_mix_quat_must_not_compile`, `kinguard_smoke`. All pass (`100% tests passed out of 7` in the final clean rebuild). Plain `KG_CHECK` is used, so checks stay active in Release.
+`ctest --test-dir build --output-on-failure` runs ten tests: `test_quat`, `test_poe`, `test_safety`, `test_noalloc`, `test_replay`, `test_ik`, `test_rnea`, `test_cbf`, `neg_mix_quat_must_not_compile`, `kinguard_smoke`. All pass (`100% tests passed out of 10` in the final run, 9.12 sec total). Plain `KG_CHECK` is used, so checks stay active in Release.
 
-Known skipped or unverified items: future timestamps (negative age) are not rejected, so a chunk stamped in the future passes the Stale check; the bench and replay hazards are synthetic; joint units are unconfirmed for all datasets; no SO-101 URDF or link lengths were found in the datasets, so the arm geometry is a placeholder; the floor guard checks joint axes 2 to 6 and the EE only; the svla degree-to-radian conversion is an assumption the data contradicts; koch and aloha robot identity was not checked; the old 58-miss partition was not recovered; no hardware was tested.
+Known skipped or unverified items: IK does not enforce joint limits and has no null-space term; 9 of 200 IK test targets did not converge; RNEA link inertias are placeholders; CBF uses a fixed 100-iteration Dykstra (not converged) and linearized floor rows, with a one-step check only (no between-sample guarantee); the zero-allocation test does not cover IK, RNEA or CBF; future timestamps (negative age) are not rejected, so a chunk stamped in the future passes the Stale check; the bench and replay hazards are synthetic; joint units are unconfirmed for all datasets; no SO-101 URDF or link lengths were found in the datasets, so the arm geometry is a placeholder; the floor guard checks joint axes 2 to 6 and the EE only; the svla degree-to-radian conversion is an assumption the data contradicts; koch and aloha robot identity was not checked; the old 58-miss partition was not recovered; no hardware was tested.
