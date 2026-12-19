@@ -1,6 +1,8 @@
 #include "kinguard/kinematics/poe.hpp"
 #include "check.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -84,8 +86,91 @@ static void test_poe_hand_fk() {
   std::puts("  PoE and DH FK vs hand-computed poses (q=0, q1=pi/2, q2=pi/2): ok");
 }
 
+static Mat4 rand_se3(std::mt19937_64& rng, double th_max) {
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  Vec6 xi;
+  xi << U(rng), U(rng), U(rng), U(rng), U(rng), U(rng);
+  xi.head<3>() *= th_max / std::max(1e-12, xi.head<3>().norm());
+  return se3_exp(xi);
+}
+
+// exp(log(T)) = T and log(exp(xi)) = xi, including near pi (theta = pi - 1e-6, pi - 1e-9).
+static void test_se3_log_roundtrip() {
+  std::mt19937_64 rng(11);
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  for (int i = 0; i < 500; ++i) {
+    const Mat4 T = rand_se3(rng, 3.0);
+    KG_CHECK((se3_exp(se3_log(T)) - T).norm() < 1e-12);
+  }
+  for (double th : {1e-4, 0.5, 2.0, kPi - 1e-6, kPi - 1e-9}) {
+    for (int i = 0; i < 100; ++i) {
+      Vec3 axis(U(rng), U(rng), U(rng));
+      axis.normalize();
+      Vec6 xi;
+      xi << th * axis, U(rng), U(rng), U(rng);
+      const Vec6 back = se3_log(se3_exp(xi));
+      KG_CHECK((back - xi).norm() < 1e-9);
+    }
+  }
+  std::puts("  se3_log round-trip (random and near-pi): ok");
+}
+
+// exp(Ad_T xi) = T exp(xi) T^-1.
+static void test_adjoint_identity() {
+  std::mt19937_64 rng(12);
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  for (int i = 0; i < 300; ++i) {
+    const Mat4 T = rand_se3(rng, 2.5);
+    Vec6 xi;
+    xi << U(rng), U(rng), U(rng), U(rng), U(rng), U(rng);
+    const Mat4 lhs = se3_exp(adjoint(T) * xi);
+    const Mat4 rhs = T * se3_exp(xi) * T.inverse();
+    KG_CHECK((lhs - rhs).norm() < 1e-12);
+  }
+  std::puts("  adjoint identity exp(Ad_T xi) = T exp(xi) T^-1: ok");
+}
+
+// Space Jacobian vs central finite differences of se3_log(T(q+h e_i) T(q)^-1) / (2h).
+static void test_jacobian_fd() {
+  const PoeModel m = nominal_arm_poe();
+  std::mt19937_64 rng(13);
+  std::uniform_real_distribution<double> U(-1.5, 1.5);
+  const double h = 1e-5;
+  for (int i = 0; i < 50; ++i) {
+    Vec6 q;
+    q << U(rng), U(rng), U(rng), U(rng), U(rng), U(rng);
+    const Mat4 Tq_inv = fk_poe(m, q).inverse();
+    const auto J = jacobian_space(m, q);
+    double worst = 0.0;
+    for (int c = 0; c < 6; ++c) {
+      Vec6 dp = q, dm = q;
+      dp[c] += h;
+      dm[c] -= h;
+      const Vec6 fd = (se3_log(fk_poe(m, dp) * Tq_inv) - se3_log(fk_poe(m, dm) * Tq_inv)) / (2.0 * h);
+      worst = std::max(worst, (fd - J.col(c)).cwiseAbs().maxCoeff());
+    }
+    KG_CHECK(worst < 1e-6);
+  }
+  std::puts("  space Jacobian vs central finite differences (50 random q): ok");
+}
+
+// link_min_z is at most the EE z (the EE is one of the points it minimizes over).
+static void test_link_min_z() {
+  const PoeModel m = nominal_arm_poe();
+  const Vec6 q0 = Vec6::Zero();
+  const double zlink = link_min_z(m, q0);
+  KG_CHECK(zlink <= (fk_poe(m, q0)(2, 3)) + 1e-12);
+  Vec6 qn = Vec6::Constant(std::nan(""));
+  KG_CHECK(std::isnan(link_min_z(m, qn)));
+  std::puts("  link_min_z <= EE z and NaN propagates: ok");
+}
+
 int main() {
   std::puts("test_poe");
+  test_se3_log_roundtrip();
+  test_adjoint_identity();
+  test_jacobian_fd();
+  test_link_min_z();
   test_se3_exp_translation();
   test_se3_exp_rotation_about_z();
   test_poe_home_is_M();

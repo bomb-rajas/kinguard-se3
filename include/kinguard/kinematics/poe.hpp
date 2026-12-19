@@ -3,7 +3,10 @@
 // Geometry is NOMINAL (SO-101-like link lengths, not calibrated to any real unit).
 #include "kinguard/math/quat.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 
 namespace kinguard {
 
@@ -29,6 +32,28 @@ inline Mat4 se3_exp(const Vec6& xi) noexcept {
   T.topLeftCorner<3, 3>() = so3_exp(w);
   T.topRightCorner<3, 1>() = (Mat3::Identity() + A * W + B * (W * W)) * v;
   return T;
+}
+
+// Inverse of se3_exp: the twist (omega, v) with exp(xi) = T. Uses so3_log and V^-1 (near-pi safe: tan(th/2) is huge there).
+inline Vec6 se3_log(const Mat4& T) noexcept {
+  const Vec3 w = so3_log(T.topLeftCorner<3, 3>());
+  const double th = w.norm();
+  const Mat3 W = hat(w);
+  const double c = th < 1e-3 ? 1.0 / 12.0 + th * th / 720.0 : (1.0 - 0.5 * th / std::tan(0.5 * th)) / (th * th);
+  const Mat3 Vinv = Mat3::Identity() - 0.5 * W + c * (W * W);
+  Vec6 xi;
+  xi << w, Vinv * T.topRightCorner<3, 1>();
+  return xi;
+}
+
+// Adjoint of T on twists (omega, v): Ad_T = [[R, 0], [p^ R, R]]. Identity: exp(Ad_T xi) = T exp(xi) T^-1.
+inline Eigen::Matrix<double, 6, 6> adjoint(const Mat4& T) noexcept {
+  Eigen::Matrix<double, 6, 6> A = Eigen::Matrix<double, 6, 6>::Zero();
+  const Mat3 R = T.topLeftCorner<3, 3>();
+  A.topLeftCorner<3, 3>() = R;
+  A.bottomRightCorner<3, 3>() = R;
+  A.bottomLeftCorner<3, 3>() = hat(T.topRightCorner<3, 1>()) * R;
+  return A;
 }
 
 struct PoeModel {
@@ -89,6 +114,36 @@ inline Mat4 fk_poe(const PoeModel& m, const Vec6& q) noexcept {
   Mat4 T = m.M;
   for (int i = 5; i >= 0; --i) T = se3_exp(m.screws[i] * q[i]) * T;
   return T;
+}
+
+// Space Jacobian (spatial twist = J qdot): column i = Ad(exp(S_0 q_0)...exp(S_{i-1} q_{i-1})) S_i.
+inline Eigen::Matrix<double, 6, 6> jacobian_space(const PoeModel& m, const Vec6& q) noexcept {
+  Eigen::Matrix<double, 6, 6> J;
+  Mat4 T = Mat4::Identity();
+  for (std::size_t i = 0; i < 6; ++i) {
+    J.col(i) = adjoint(T) * m.screws[i];
+    T = T * se3_exp(m.screws[i] * q[i]);
+  }
+  return J;
+}
+
+// Lowest z among joint axes 2..6 and the EE origin. Joint 1 is skipped: its axis is the base vertical through the
+// origin, so its point sits at base height for every q. Axis point p_i = w_i x v_i (closest point to the origin,
+// |w_i| = 1); joint i does not move it, so the prefix product up to i-1 is enough. NaN in -> NaN out.
+inline double link_min_z(const PoeModel& m, const Vec6& q) noexcept {
+  Mat4 T = Mat4::Identity();
+  double zmin = std::numeric_limits<double>::infinity();
+  for (std::size_t i = 0; i < 6; ++i) {
+    if (i > 0) {
+      const Vec3 p = m.screws[i].head<3>().cross(m.screws[i].tail<3>());
+      const double z = (T * Eigen::Vector4d(p.x(), p.y(), p.z(), 1.0))(2);
+      if (std::isnan(z)) return z;
+      zmin = std::min(zmin, z);
+    }
+    T = T * se3_exp(m.screws[i] * q[i]);
+  }
+  const double ze = (T * m.M)(2, 3);
+  return std::isnan(ze) ? ze : std::min(zmin, ze);
 }
 
 }  // namespace kinguard

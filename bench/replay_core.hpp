@@ -1,28 +1,30 @@
 #pragma once
-// Pure helpers for the real-trajectory replay: CSV parsing, chunk construction from recorded
-// actions, and a data-derived limit envelope. Header-only; used by bench/replay.cpp and tests/test_replay.cpp.
+// Pure helpers for the real-trajectory replay: CSV and manifest parsing, chunk construction from recorded
+// actions, and a percentile + margin limit envelope. Header-only; used by bench/replay.cpp and tests/test_replay.cpp.
 #include "kinguard/safety/gate.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace kinguard::replay {
 
-inline constexpr double kFps = 30.0;   // dataset frame rate (info.json)
-inline constexpr double kDt = 1.0 / kFps;
-inline constexpr double kPosMargin = 0.05;   // rad, added beyond the observed joint extremes
-inline constexpr double kRateMargin = 1.2;   // multiplier on observed max per-step command change and lag
+inline constexpr double kRateMargin = 1.2;     // multiplier on observed max per-step command change and lag
+inline constexpr double kTrainFrac = 0.8;      // first 80% of episodes (by id) fit the envelope; the rest are held out
+inline constexpr double kDefaultTrimPct = 0.5; // percentile trimmed from each tail: envelope = [P0.5, P99.5] of train values
+inline constexpr double kDefaultMargin = 0.10; // fraction of each joint's [P_lo, P_hi] range added on each side
 
 struct Frame {
   int episode = 0;
   double t = 0.0;                    // s, dataset timestamp
-  std::array<double, kArmDof> q{};   // observation.state, rad
-  std::array<double, kArmDof> a{};   // action, rad
+  std::array<double, kArmDof> q{};   // observation.state, units as exported (see data/manifest.csv)
+  std::array<double, kArmDof> a{};   // action
 };
 
 // Parses "episode,t,q0..q5,a0..a5". Returns false on any malformed or short line.
@@ -66,6 +68,38 @@ inline bool load_csv(const char* path, std::vector<Frame>& out) {
   return true;
 }
 
+// One manifest row: name, csv (relative to the manifest directory), fps. Other columns are for humans.
+struct DatasetSpec {
+  std::string name;
+  std::string csv;
+  double fps = 0.0;
+};
+
+// Parses data/manifest.csv (header line, then name,csv,fps,...). Returns false if the file cannot be opened.
+inline bool load_manifest(const char* path, std::vector<DatasetSpec>& out) {
+  std::FILE* fp = std::fopen(path, "r");
+  if (!fp) return false;
+  char buf[1024];
+  bool first = true;
+  while (std::fgets(buf, sizeof buf, fp)) {
+    if (first) {
+      first = false;
+      continue;
+    }
+    DatasetSpec s;
+    char name[256], csv[256], rest[512];
+    double fps = 0.0;
+    if (std::sscanf(buf, "%255[^,],%255[^,],%lf,%511[^\n]", name, csv, &fps, rest) == 4 && fps > 0.0) {
+      s.name = name;
+      s.csv = csv;
+      s.fps = fps;
+      out.push_back(s);
+    }
+  }
+  std::fclose(fp);
+  return true;
+}
+
 inline JointVec to_joint_vec(const std::array<double, kArmDof>& x) {
   JointVec v = JointVec::Zero();
   for (std::size_t j = 0; j < kArmDof; ++j) v[j] = x[j];
@@ -73,7 +107,7 @@ inline JointVec to_joint_vec(const std::array<double, kArmDof>& x) {
 }
 
 // Chunk for frame i: the recorded actions a[i..i+h-1] within the same episode, h <= kMaxHorizon.
-// Waypoint k is the action k frames ahead, so spacing is kDt (matches Limits::dt).
+// Waypoint k is the action k frames ahead, so spacing is 1/fps (matches Limits::dt).
 inline Chunk build_chunk(const std::vector<Frame>& fr, std::size_t i) {
   Chunk c;
   c.t_stamp = fr[i].t;
@@ -85,29 +119,59 @@ inline Chunk build_chunk(const std::vector<Frame>& fr, std::size_t i) {
   return c;
 }
 
-// Envelope fitted on frames of episodes < train_episodes. Positions: observed min/max of state and
-// action, plus kPosMargin. Velocity: kRateMargin * max per-frame action change. Step jump: kRateMargin *
-// max |action[t] - state[t]|_inf, i.e. the command-to-measured lag. Floor is disabled (see replay.cpp).
-inline Limits fit_envelope(const std::vector<Frame>& fr, int train_episodes) {
+// Nearest-rank percentile, p in [0, 1]. Takes a copy because it sorts.
+inline double percentile(std::vector<double> v, double p) {
+  const std::size_t n = v.size();
+  std::sort(v.begin(), v.end());
+  std::size_t idx = static_cast<std::size_t>(std::ceil(p * static_cast<double>(n)));
+  idx = idx == 0 ? 0 : idx - 1;
+  return v[std::min(idx, n - 1)];
+}
+
+// Episodes with id < cutoff are training episodes. Cutoff is the id of the first held-out episode:
+// the first floor(frac * n) distinct ids (sorted) are training. With fewer than 2 episodes everything trains.
+inline int train_cutoff(const std::vector<Frame>& fr, double frac) {
+  std::vector<int> ids;
+  for (const Frame& f : fr) ids.push_back(f.episode);
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  const std::size_t n = ids.size();
+  if (n < 2) return std::numeric_limits<int>::max();
+  const std::size_t k = std::clamp<std::size_t>(static_cast<std::size_t>(frac * static_cast<double>(n)), 1, n - 1);
+  return ids[k];
+}
+
+// Envelope fitted on frames with episode < train_cut. Per joint, the box is [P_lo, P_hi] of the observed state
+// and action values (P_lo = percentile trim_pct/100, P_hi = 1 - trim_pct/100), widened on each side by
+// margin * (P_hi - P_lo). Percentiles ignore outliers; the margin is what lets held-out episodes stay inside.
+// Velocity: kRateMargin * max per-frame action change. Step jump: kRateMargin * max |action - state|, i.e. the
+// command-to-measured lag. Floor is disabled (see replay.cpp).
+inline Limits fit_envelope(const std::vector<Frame>& fr, int train_cut, double dt, double trim_pct,
+                           double margin) {
   Limits lim;
-  JointVec lo = JointVec::Constant(1e300), hi = JointVec::Constant(-1e300);
+  std::array<std::vector<double>, kArmDof> vals;
   JointVec vmax = JointVec::Zero();
   double lag_max = 0.0;
   for (std::size_t i = 0; i < fr.size(); ++i) {
-    if (fr[i].episode >= train_episodes) continue;
+    if (fr[i].episode >= train_cut) continue;
     const JointVec q = to_joint_vec(fr[i].q), a = to_joint_vec(fr[i].a);
-    lo = lo.cwiseMin(q).cwiseMin(a);
-    hi = hi.cwiseMax(q).cwiseMax(a);
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+      vals[j].push_back(fr[i].q[j]);
+      vals[j].push_back(fr[i].a[j]);
+    }
     lag_max = std::max(lag_max, (a - q).head<kArmDof>().cwiseAbs().maxCoeff());
-    if (i + 1 < fr.size() && fr[i + 1].episode == fr[i].episode)
+    if (i + 1 < fr.size() && fr[i + 1].episode == fr[i].episode && fr[i + 1].episode < train_cut)
       vmax = vmax.cwiseMax((to_joint_vec(fr[i + 1].a) - a).cwiseAbs());
   }
   for (std::size_t j = 0; j < kArmDof; ++j) {
-    lim.q_min[j] = lo[j] - kPosMargin;
-    lim.q_max[j] = hi[j] + kPosMargin;
-    lim.v_max[j] = kRateMargin * vmax[j] / kDt;
+    const double lo = percentile(vals[j], trim_pct / 100.0);
+    const double hi = percentile(vals[j], 1.0 - trim_pct / 100.0);
+    const double w = margin * (hi - lo);
+    lim.q_min[j] = lo - w;
+    lim.q_max[j] = hi + w;
+    lim.v_max[j] = kRateMargin * vmax[j] / dt;
   }
-  lim.dt = kDt;
+  lim.dt = dt;
   lim.step_jump_max = kRateMargin * lag_max;
   lim.floor_z = -1e6;
   lim.heartbeat_timeout = 0.2;

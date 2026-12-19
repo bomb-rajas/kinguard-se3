@@ -114,21 +114,27 @@ static void test_guard_step_jump() {
   std::puts("  guard 4 step-jump: pass + veto: ok");
 }
 
-// (5) floor via FK on EE origin
+// (5) floor via FK: lowest joint axis or EE origin (placeholder geometry)
 static void test_guard_floor() {
   const State s = valid_state();
   const double z = ee_z(s.q);
-  KG_CHECK(z > 0.0);  // base pose sits above the nominal floor
+  const double zlink = link_min_z(kModel, s.q.head<6>());
+  KG_CHECK(zlink <= z);
   Limits lim;
-  lim.floor_z = z - 0.01;
+  lim.floor_z = zlink - 0.01;
   KG_CHECK(floor_margin(lim, kModel, hold_chunk(s, 1.0)) > 0.0);
-  lim.floor_z = z + 0.01;
+  lim.floor_z = zlink + 0.01;
   KG_CHECK(floor_margin(lim, kModel, hold_chunk(s, 1.0)) < 0.0);
+  // EE above the floor but a joint axis below it: the link check must veto (EE-only check would pass).
+  if (z - zlink > 0.02) {
+    lim.floor_z = 0.5 * (zlink + z);
+    KG_CHECK(floor_margin(lim, kModel, hold_chunk(s, 1.0)) < 0.0);
+  }
   const SafetyGate gate(lim, kModel);
   const GateVerdict v = gate.evaluate(s, hold_chunk(s, 1.0), ctx_at(1.0));
   KG_CHECK(v.verdict == Verdict::VetoHold);
   KG_CHECK(v.triggered == guard_bit(Guard::Floor));
-  std::printf("  guard 5 floor: base EE z = %.4f m; pass (floor z-0.01) + veto (floor z+0.01): ok\n", z);
+  std::printf("  guard 5 floor: base EE z = %.4f m, lowest link z = %.4f m; pass + veto: ok\n", z, zlink);
 }
 
 // (6) stale heartbeat / stale chunk stamp

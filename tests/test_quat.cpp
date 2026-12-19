@@ -1,6 +1,7 @@
 #include "kinguard/math/quat.hpp"
 #include "check.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <type_traits>
@@ -107,8 +108,42 @@ static void test_so3_near_pi() {
   std::puts("  SO3 log near pi (delta 1e-3..1e-8): recovers rotation vector, sign correct: ok");
 }
 
+static void test_slerp() {
+  const auto a = UnitQuat::make(QuatWxyz::from_wxyz(1, 0, 0, 0));
+  const auto b = UnitQuat::make(QuatWxyz::from_wxyz(0, 1, 0, 0));
+  KG_CHECK(a && b);
+  const auto s0 = slerp(*a, *b, 0.0), s1 = slerp(*a, *b, 1.0), sh = slerp(*a, *b, 0.5);
+  KG_CHECK(s0 && s1 && sh);
+  KG_CHECK(std::fabs(s0->quat().w() - 1.0) < 1e-15);
+  KG_CHECK(std::fabs(s1->quat().x() - 1.0) < 1e-15);
+  // Midpoint of 90 deg about x: 45 deg about x, unit norm.
+  const double h = std::sqrt(0.5);
+  KG_CHECK(std::fabs(sh->quat().w() - h) < 1e-12 && std::fabs(sh->quat().x() - h) < 1e-12);
+  // Antipodal input: b and -b are the same rotation, so slerp must take the short path (no 2 pi spin).
+  const auto nb = UnitQuat::make(QuatWxyz::from_wxyz(0, -1, 0, 0));
+  const auto sn = slerp(*a, *nb, 0.5);
+  KG_CHECK(sn && std::fabs(sn->quat().w() - h) < 1e-12 && std::fabs(sn->quat().x() + h) < 1e-12);
+  // Nearly parallel: nlerp fallback stays unit and close to both ends.
+  const auto c = UnitQuat::make(QuatWxyz::from_wxyz(1, 1e-9, 0, 0));
+  const auto sc = slerp(*a, *c, 0.3);
+  KG_CHECK(sc && std::fabs(sc->quat().w() * sc->quat().w() + sc->quat().x() * sc->quat().x() - 1.0) < 1e-12);
+  KG_CHECK(!slerp(*a, *b, 1.5).has_value() && !slerp(*a, *b, NAN).has_value());
+  // Unit norm for random pairs.
+  std::mt19937_64 rng(21);
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  for (int i = 0; i < 500; ++i) {
+    const auto p = UnitQuat::make(QuatWxyz::from_wxyz(U(rng), U(rng), U(rng), U(rng)));
+    const auto r = UnitQuat::make(QuatWxyz::from_wxyz(U(rng), U(rng), U(rng), U(rng)));
+    const auto s = slerp(*p, *r, 0.37);
+    const QuatWxyz& q = s->quat();
+    KG_CHECK(std::fabs(q.w() * q.w() + q.x() * q.x() + q.y() * q.y() + q.z() * q.z() - 1.0) < 1e-12);
+  }
+  std::puts("  slerp endpoints, midpoint, antipodal, nlerp fallback, unit norm: ok");
+}
+
 int main() {
   std::puts("test_quat");
+  test_slerp();
   test_conversion_roundtrip();
   test_rotate_both_types();
   test_multiply_composes_rotations();

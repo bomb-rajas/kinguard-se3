@@ -150,11 +150,13 @@ inline double step_jump_margin(const Limits& lim, const JointVec& q_now, const C
   return lim.step_jump_max - (c.q[0].head<kArmDof>() - q_now.head<kArmDof>()).cwiseAbs().maxCoeff();
 }
 
-// Minimum over waypoints of (EE origin z - floor_z). Negative means table dive.
+// Minimum over waypoints of (lowest joint-axis or EE z - floor_z). Negative means a link dives below the floor.
+// shortcut: plane is fixed to z = floor_z (normal +z) and geometry is the nominal placeholder arm; upgrade to a
+// general workspace plane with calibrated link lengths before any hardware use.
 inline double floor_margin(const Limits& lim, const PoeModel& model, const Chunk& c) noexcept {
   double m = std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < c.horizon; ++k) {
-    const double z = fk_poe(model, c.q[k].head<kArmDof>())(2, 3) - lim.floor_z;
+    const double z = link_min_z(model, c.q[k].head<kArmDof>()) - lim.floor_z;
     // FK can overflow to NaN for huge finite joints. std::min would drop a NaN, so map it to a violation.
     m = std::isnan(z) ? -std::numeric_limits<double>::infinity() : std::min(m, z);
   }

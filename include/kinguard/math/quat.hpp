@@ -149,4 +149,26 @@ inline Vec3 so3_log(const Mat3& R) noexcept {
   return sv * (theta / s);
 }
 
+// Shortest-path slerp, t in [0, 1]. Flips b when dot < 0 (q and -q are the same rotation). Nearly parallel inputs
+// (dot > 0.9995) use normalized lerp, which avoids sin(theta) cancellation. nullopt if t is outside [0, 1] or NaN.
+inline std::optional<UnitQuat> slerp(const UnitQuat& a, const UnitQuat& b, double t) noexcept {
+  if (!(t >= 0.0 && t <= 1.0)) return std::nullopt;
+  const QuatWxyz qa = a.quat();
+  QuatWxyz qb = b.quat();
+  double d = qa.w() * qb.w() + qa.x() * qb.x() + qa.y() * qb.y() + qa.z() * qb.z();
+  if (d < 0.0) {
+    d = -d;
+    qb = QuatWxyz::from_wxyz(-qb.w(), -qb.x(), -qb.y(), -qb.z());
+  }
+  double wa = 1.0 - t, wb = t;
+  if (d <= 0.9995) {
+    const double th = std::acos(d);
+    const double s = std::sin(th);
+    wa = std::sin((1.0 - t) * th) / s;
+    wb = std::sin(t * th) / s;
+  }
+  return UnitQuat::make(QuatWxyz::from_wxyz(wa * qa.w() + wb * qb.w(), wa * qa.x() + wb * qb.x(),
+                                            wa * qa.y() + wb * qb.y(), wa * qa.z() + wb * qb.z()));
+}
+
 }  // namespace kinguard

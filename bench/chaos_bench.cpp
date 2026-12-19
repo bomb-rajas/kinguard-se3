@@ -61,7 +61,7 @@ constexpr std::uint32_t kExpectedBit[kHazardKinds] = {
 enum NearValid : int { kValidAtLimit = 0, kValidAtVelocity, kValidAtFloor, kValidAtStale, kNearValidKinds };
 
 double floor_clearance(const PoeModel& m, const JointVec& q) {
-  return fk_poe(m, q.head<6>())(2, 3) - kFloorZ;
+  return link_min_z(m, q.head<6>()) - kFloorZ;
 }
 
 bool in_shrunk_box(const Limits& lim, const JointVec& q) {
