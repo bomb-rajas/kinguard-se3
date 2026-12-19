@@ -148,7 +148,13 @@ static void test_guard_stale() {
   KG_CHECK(v.triggered == guard_bit(Guard::Stale));
   const GateVerdict v2 = gate.evaluate(s, hold_chunk(s, 0.5), Context{1.0, 0.99});  // stale chunk stamp
   KG_CHECK(v2.triggered == guard_bit(Guard::Stale));
-  std::puts("  guard 6 stale heartbeat / chunk stamp: pass + veto: ok");
+  // Future stamps have negative age; they must veto, not pass as "fresh".
+  const GateVerdict fut = gate.evaluate(s, hold_chunk(s, 1.5), Context{1.0, 0.99});  // chunk 0.5 s in the future
+  KG_CHECK(fut.verdict == Verdict::VetoHold);
+  KG_CHECK(fut.triggered == guard_bit(Guard::Stale));
+  const GateVerdict fut_hb = gate.evaluate(s, hold_chunk(s, 1.0), Context{1.0, 1.5});  // heartbeat in the future
+  KG_CHECK(fut_hb.triggered == guard_bit(Guard::Stale));
+  std::puts("  guard 6 stale heartbeat / chunk stamp: pass + veto, future stamps veto: ok");
 }
 
 static void test_embodiment_and_integration() {

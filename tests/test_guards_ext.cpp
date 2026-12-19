@@ -278,20 +278,21 @@ void test_capsule_points() {
 
 void test_capsule_model() {
   const PoeModel model = nominal_arm_poe();
+  // Home pose (all zeros). Links 2 and 4 share the wrist point X3 == X5, so that pair is skipped. The nearest
+  // remaining pair is link 0 (origin to (0,0,0.1)) and link 2 (from (0.116,0,0.1)): distance 0.116 m exactly.
+  const Chunk home = chunk_const(JointVec::Zero(), 1);
+  KG_CHECK(std::abs(capsule_margin(model, Vec6::Constant(0.01), home) - (0.116 - 0.02)) < 1e-9);
+  KG_CHECK(passes(capsule_margin(model, Vec6::Constant(0.01), home)));
+  KG_CHECK(!passes(capsule_margin(model, Vec6::Constant(0.06), home)));  // 2 * 0.06 > 0.116
+  // A pose that is not the home pose: no longer vetoed at every radius (the coincident-point bug gave -2r).
   const Chunk c = chunk_const(jv(kQTest), 1);
-  // Known limit of the placeholder arm: joint-3 and joint-5 axis points coincide (X3 == X5, see the report),
-  // so non-adjacent links 2 and 4 touch at distance 0 at this pose. Zero radii therefore give margin 0 (boundary
-  // accept) and any positive radius vetoes. This test pins that behaviour until the geometry is replaced.
-  const double D = capsule_margin(model, Vec6::Zero(), c);
-  KG_CHECK(std::abs(D) < 1e-12);
-  KG_CHECK(passes(D));
-  KG_CHECK(!passes(capsule_margin(model, Vec6::Constant(1e-3), c)));
+  KG_CHECK(passes(capsule_margin(model, Vec6::Constant(0.01), c)));
   KG_CHECK(!passes(capsule_margin(model, Vec6::Constant(1.0), c)));  // 1 m capsules always overlap
   JointVec qn = jv(kQTest);
   qn[0] = kNaN;
   KG_CHECK(!passes(capsule_margin(model, Vec6::Zero(), chunk_const(qn, 1))));
   KG_CHECK(!passes(capsule_margin(model, Vec6::Constant(kNaN), c)));
-  std::puts("  capsule model: pinned placeholder-arm limit (D = 0, any radius > 0 vetoes), NaN veto: ok");
+  std::puts("  capsule model: home pose margin 0.116 - 2r exact, kQTest passes at 1 cm, 1 m vetoes, NaN veto: ok");
 }
 
 void test_geofence() {

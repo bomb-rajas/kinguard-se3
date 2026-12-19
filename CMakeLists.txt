@@ -46,6 +46,7 @@ kg_add_test(test_rnea tests/test_rnea.cpp)
 kg_add_test(test_cbf tests/test_cbf.cpp)
 kg_add_test(test_guards_ext tests/test_guards_ext.cpp)
 kg_add_test(test_rrt tests/test_rrt.cpp)
+kg_add_test(test_gate_ext tests/test_gate_ext.cpp)
 target_include_directories(test_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
 # Must fail to compile: mixing QuatWxyz and QuatXyzw is a type error.
@@ -65,3 +66,22 @@ add_executable(kinguard_replay bench/replay.cpp)
 target_link_libraries(kinguard_replay PRIVATE kinguard::kinguard)
 target_compile_options(kinguard_replay PRIVATE ${KG_WARN_FLAGS})
 target_include_directories(kinguard_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
+# Optional Python module. Needs pybind11; default build does not use it.
+#   -DKINGUARD_PYTHON=ON -DPython_EXECUTABLE=<repo>/.venv/bin/python
+option(KINGUARD_PYTHON "Build the pybind11 module (kinguard_py)" OFF)
+if(KINGUARD_PYTHON)
+  find_package(Python 3.8 REQUIRED COMPONENTS Interpreter Development.Module)  # pybind11 3.x needs FindPython
+  execute_process(COMMAND ${Python_EXECUTABLE} -m pybind11 --cmakedir
+                  OUTPUT_VARIABLE KG_PB11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE KG_PB11_RC)
+  if(NOT KG_PB11_RC EQUAL 0)
+    message(FATAL_ERROR "pybind11 not importable from ${Python_EXECUTABLE}; pass -DPython_EXECUTABLE=.venv/bin/python")
+  endif()
+  find_package(pybind11 CONFIG REQUIRED HINTS ${KG_PB11_DIR})
+  pybind11_add_module(kinguard_py bindings/python/kinguard_py.cpp)
+  set_target_properties(kinguard_py PROPERTIES OUTPUT_NAME kinguard
+                        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/python)
+  target_link_libraries(kinguard_py PRIVATE kinguard::kinguard)
+  add_test(NAME test_bindings COMMAND ${Python_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bindings.py)
+  set_tests_properties(test_bindings PROPERTIES ENVIRONMENT "KINGUARD_BUILD_DIR=${CMAKE_BINARY_DIR}")
+endif()

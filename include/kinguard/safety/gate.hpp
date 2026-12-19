@@ -99,10 +99,11 @@ inline bool embodiment_mismatch(const State& s, const Chunk& c) noexcept {
   return s.dof != kArmDof || c.horizon == 0 || c.horizon > kMaxHorizon;
 }
 
-// Returns margin = timeout - age. Stale if < 0.
+// Returns margin = timeout - age. Stale if < 0. A negative age (stamp in the future) is a violation, not fresh.
 inline double stale_margin(const Limits& lim, const Context& ctx, const Chunk& c) noexcept {
   const double age_hb = ctx.now - ctx.last_heartbeat;
   const double age_chunk = ctx.now - c.t_stamp;
+  if (age_hb < 0.0 || age_chunk < 0.0) return -std::numeric_limits<double>::infinity();
   return lim.heartbeat_timeout - std::max(age_hb, age_chunk);
 }
 
@@ -167,6 +168,9 @@ class SafetyGate {
  public:
   SafetyGate(const Limits& lim, const PoeModel& model) noexcept
       : lim_(lim), model_(model), limits_ok_(limits_valid(lim)) {}
+
+  const Limits& limits() const noexcept { return lim_; }
+  const PoeModel& model() const noexcept { return model_; }
 
   GateVerdict evaluate(const State& s, const Chunk& c, const Context& ctx) const noexcept {
     GateVerdict out;

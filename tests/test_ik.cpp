@@ -48,6 +48,31 @@ int main() {
               converged, worst);
   KG_CHECK(converged >= kTrials * 9 / 10);
 
+  // Joint limits: a target that is reachable inside the box converges from a start outside it (start is projected).
+  {
+    IkOptions o;
+    o.q_min = Vec6::Constant(-0.2);
+    o.q_max = Vec6::Constant(0.2);
+    const Vec6 qt = (Vec6() << 0.1, -0.1, 0.1, 0.05, -0.05, 0.1).finished();
+    const IkResult r = ik_dls(m, fk_poe(m, qt), Vec6::Constant(0.5), o);
+    KG_CHECK(r.converged);
+    KG_CHECK((r.q.array() >= -0.2).all() && (r.q.array() <= 0.2).all());
+    KG_CHECK(pose_err(fk_poe(m, r.q), fk_poe(m, qt)) < 1e-7);
+    std::puts("  joint limits: in-box target converges from out-of-box start, result inside the box: ok");
+  }
+  // Joint limits: a target that needs joint 0 = 0.5 rad cannot be reached with joint 0 <= 0.2. The result stays
+  // inside the box and is reported as not converged.
+  {
+    IkOptions o;
+    o.q_min = Vec6::Constant(-0.2);
+    o.q_max = Vec6::Constant(0.2);
+    const Vec6 qt = (Vec6() << 0.5, 0.0, 0.0, 0.0, 0.0, 0.0).finished();
+    const IkResult r = ik_dls(m, fk_poe(m, qt), Vec6::Zero(), o);
+    KG_CHECK((r.q.array() >= -0.2).all() && (r.q.array() <= 0.2).all());
+    KG_CHECK(!r.converged);
+    std::puts("  joint limits: unreachable-in-box target stays inside the box and does not converge: ok");
+  }
+
   std::puts("test_ik: all passed");
   return 0;
 }

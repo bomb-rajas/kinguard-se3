@@ -10,13 +10,14 @@ flowchart LR
     G -->|Allow / Projected| C[Safe command]
     G -->|VetoHold / VetoRecover| H[Hold or recover]
     G -.-> A[(AuditRing)]
+    G -.->|optional, evaluate_ext| E[6 extra guards]
     classDef done fill:#dfe8d6,stroke:#4b6b3a;
     classDef planned fill:#f2f2f2,stroke:#999,stroke-dasharray: 4 3;
-    class G,A done;
+    class G,A,E done;
     class C,H planned;
 ```
 
-Implemented: `SafetyGate`, `AuditRing`, PoE/DH kinematics, quaternion and SO(3) types, damped-least-squares IK, RNEA inverse dynamics, and a one-step CBF filter for joint limits and the floor. Planned: the executor side (`C`, `H`) and everything in the checklist below marked planned.
+Implemented: `SafetyGate` (7 guards), the optional extra-guard layer `evaluate_ext`, `AuditRing`, PoE/DH kinematics, quaternion and SO(3) types, damped-least-squares IK with joint limits, RNEA inverse dynamics, RRT-Connect, a one-step CBF filter for joint limits and the floor, and pybind11 Python bindings. Planned: the executor side (`C`, `H`) and everything in the checklist below marked planned.
 
 ## Quickstart
 
@@ -53,27 +54,37 @@ Done means code and a test both exist.
 | PoE FK and DH FK, nominal 6-DoF arm | Done (hand-computed absolute poses, plus PoE vs DH over 1000 random q) |
 | Franka Panda 7-DoF, bimanual models | Planned |
 | Geometric Jacobian with finite-difference check | Done (space Jacobian, tested against central differences at 50 random q) |
-| Damped-least-squares IK (null-space term not built: the 6-DoF arm is not redundant) | Done (tested: FK round-trip, 191 of 200 random targets converged, worst converged pose error 1.122e-09) |
+| Damped-least-squares IK (null-space term not built: the 6-DoF arm is not redundant), joint limits via `IkOptions::q_min/q_max` (start projected, every step clamped) | Done (tested: FK round-trip, 191 of 200 random targets converged, worst converged pose error 1.122e-09; in-box target converges from an out-of-box start, unreachable-in-box target stays inside the box and is not converged) |
 | Manipulability / singularity monitor | Planned |
 | RNEA inverse dynamics, M(q), g(q), friction | Done (tested: hand-computed 1-DoF and 2-DoF cases, 1-DoF with COM offset and inertia about COM; 6-DoF gravity vs dU/dq and M(q) symmetric and positive definite over 100 random q, for origin-mass and distinct-COM link sets; link inertia is a placeholder, not identified) |
-| SafetyGate guardrails: NaN/Inf (state, chunk, clocks, limits), embodiment (dof/horizon), stale heartbeat or chunk stamp, joint position limits, velocity limit, step-jump, floor via FK | Done (each tested for pass and veto; NaN/Inf and projection closure tested, plus a seeded fuzz test) |
-| Guard functions in `guards_ext.hpp`, not yet wired into SafetyGate: acceleration, jerk, workspace box, singularity (sigma_min of the 6x6 space Jacobian), capsule self-collision, geofence keep-out box | Done as margin functions (each tested for accept, reject, boundary and NaN veto; 0 heap allocations over 60000 guard calls in `test_guards_ext`). Measured limit: the capsule guard vetoes every pose of the placeholder arm at any positive radius. Joint-3 and joint-5 axis points coincide (X3 == X5 at 2000 of 2000 random poses), so links 2 and 4 touch at distance 0 |
-| SafetyGate guardrails: torque envelope, human-proximity scaling, obstacle clearance, wrist force, tactile spike, energy tank | Planned |
+| SafetyGate guardrails: NaN/Inf (state, chunk, clocks, limits), embodiment (dof/horizon), stale heartbeat or chunk stamp (a stamp in the future is vetoed), joint position limits, velocity limit, step-jump, floor via FK | Done (each tested for pass and catch; NaN/Inf and projection closure tested, plus a seeded fuzz test) |
+| Extra guards: acceleration, jerk, workspace box, singularity (sigma_min of the 6x6 space Jacobian), capsule self-collision, geofence keep-out box | Done as the optional `evaluate_ext` layer (`gate_ext.hpp`), not inside `SafetyGate::evaluate`, so the 7-guard `Guard` enum, `kNumGuards` and `GateVerdict` are unchanged. Each guard is tested for accept, reject, boundary and NaN (`test_guards_ext`) and for pass and veto through `evaluate_ext` (`test_gate_ext`). 0 heap allocations over 2000 `evaluate_ext` calls with all six enabled. Capsule: pairs that are adjacent or share a joint point are skipped; the placeholder wrist has X3 == X5, which made every pose veto before this fix |
+| SafetyGate guardrails: torque envelope, human-proximity scaling, obstacle clearance, wrist force, tactile spike, energy tank | Planned (6 of the 19 planned) |
 | `AuditRing` fixed-size audit log | Done (tested) |
 | Zero heap allocation in `evaluate` and `audit.push` | Done (tested by counting global `operator new`) |
-| CBF filter for joint limits and floor (one-step, next-state checked) | Done (tested: 5000 random safe states keep the next state safe; floor row binds exactly at the bound; backtracking fires with scale 2^-7) |
+| CBF filter (projector) for joint limits and floor (one-step, next-state checked) | Done (`test_cbf`; not one of the 19 guardrails; tested: 5000 random safe states keep the next state safe; floor row binds exactly at the bound; backtracking fires with scale 2^-7) |
 | PID / impedance / admittance / OSC controllers | Planned |
 | RRT-Connect (joint space, floor and joint-limit validity, shortcut smoothing) | Done (tested: `test_rrt`); PRM and time scaling Planned |
 | Chaos latency bench, 100k commands | Done (`kinguard_smoke`, synthetic) |
 | Real-trajectory replay through the gate: svla_so101_pickplace, koch_pick_place_1_lego, aloha_sim_insertion_human (two 6-DoF arms), per-dataset table and margin sweep | Done (`kinguard_replay`, `test_replay`); Floor guard not evaluated in replay |
-| nanobind Python bindings | Planned |
+| Python bindings (pybind11, `-DKINGUARD_PYTHON=ON`): fk, ik, rnea, rrt_connect, Limits, SafetyGate.evaluate | Done (tested: `tests/test_bindings.py`, 9 tests; `scripts/py_demo.py`) |
 | ROS 2 node adapter | Planned (ROS 2 is not installed here, so nothing was written or built) |
+
+**Guardrail count (19 planned).** The 19 are 7 base `SafetyGate` guards + 6 extra guards + 6 planned `SafetyGate` guardrails (torque envelope, human-proximity scaling, obstacle clearance, wrist force, tactile spike, energy tank). 13 of 19 are built. 12 of the 13 have a test that asserts a veto verdict (`VetoHold` or `VetoRecover`):
+
+- Base 6 with a veto test (`tests/test_safety.cpp`): NonFinite (VetoHold), Embodiment (wrong dof, VetoRecover), Stale (VetoHold, future stamps too), Position (state outside the box, VetoRecover), StepJump (VetoHold), Floor (VetoHold).
+- Extra 6 (`tests/test_gate_ext.cpp`): Accel, Jerk, Workspace, Singularity, Capsule, Geofence (each VetoHold through `evaluate_ext`).
+- Velocity is built and tested, but it is enforced by projection only (scaled-down chunk, `Projected`, asserted in `test_safety`). It has no veto test, and it is not counted in the 12.
+
+6 remain planned. The CBF projector (`include/kinguard/safety/cbf.hpp`, `tests/test_cbf.cpp`) is built and tested and is not counted in the 19. Earlier text said it was planned; that was wrong.
 
 Known limits of the floor guardrail: it checks the lowest of joint axes 2 to 6 and the EE origin against a fixed plane `z = floor_z` (normal +z). Joint 1 is skipped because its axis sits at base height for every q. The arm geometry is a placeholder: no SO-101 URDF or link lengths were found in the datasets, so nothing is calibrated.
 
 ## Verified results
 
 Smoke output below is the verbatim stdout of run 1 of 5 (`./build/kinguard_smoke`, same build as above). Runs 2 to 5 match run 1 on every line except the latency lines; the checksum (1857559) was identical in all 5 runs. The checksum and planted counts differ from the earlier README (checksum 1862902, 9998 planted) because the floor guard now checks joint axes 2 to 6 plus the EE, which changes the generated floor samples. Interception and false-veto results are unchanged at 100% and 0.
+
+Re-run on 2026-12-19 with the current build (after the capsule, future-stamp and IK changes): checksum 1857559, and every planted, intercepted, near-threshold, verdict and audit line matched run 1 below. The latency line from that re-run is not quoted, because it was not a controlled timing run.
 
 ```
 kinguard_smoke: chaos bench, seeded (seed 20260101), commands = 100000
@@ -224,7 +235,7 @@ margin sweep (same hazards; default margin 0.10):
     0.50          0.00%        100.00%        100.00%        100.00%          0.00%        100.00%     78.29%
 ```
 
-Reading the sweep: on svla, held-out false vetoes fall from 30.16% at margin 0.10 to 7.43% at 0.20 and 0.00% at 0.30. The cost is `limit_overrun`: it is caught 100% at margin up to 0.10 and 0% from 0.20 on, because the injected overrun sits 0.15 of the reference range past the joint edge, and a margin of 0.15 or more contains it. That 0.15 is this code's choice, so the 0% is a property of the injected size, not a general result. Koch and the aloha arms already have 0.00% to 0.72% held-out false vetoes at margin 0.10. The default stays at 0.10 as a baseline, not as a recommendation: on svla no margin in the sweep gives both a low false-veto rate and full overrun coverage.
+Reading the sweep: on svla, held-out false vetoes fall from 30.16% at margin 0.10 to 7.43% at 0.20 and 0.00% at 0.30. The cost is `limit_overrun`: it is caught 100% at margin up to 0.10 and 0% from 0.20 on, because the injected overrun sits 0.15 of the reference range past the joint edge, and a margin of 0.15 or more contains it. That 0.15 is this code's choice, so the 0% is a property of the injected size, not a general result. Koch and the aloha arms already have 0.00% to 0.72% held-out false vetoes at margin 0.10. The default stays at 0.10 as a baseline, not as a recommendation (decision recorded 2026-12-19: kept at 0.10 and not tuned on the held-out episodes; the replay method was not changed; re-running `./build/kinguard_replay` on 2026-12-19 reproduced the frames, held-out, false-veto, injection-catch and miss columns of the table above; the p50/p99 latency columns differed and are not used as results): on svla no margin in the sweep gives both a low false-veto rate and full overrun coverage.
 
 **Caveats.**
 
@@ -239,6 +250,19 @@ Reading the sweep: on svla, held-out false vetoes fall from 30.16% at margin 0.1
 
 ## Tests
 
-`ctest --test-dir build --output-on-failure` runs twelve tests: `test_quat`, `test_poe`, `test_safety`, `test_noalloc`, `test_replay`, `test_ik`, `test_rnea`, `test_cbf`, `neg_mix_quat_must_not_compile`, `kinguard_smoke`. All pass (`100% tests passed out of 10` in the final run, 9.12 sec total). Plain `KG_CHECK` is used, so checks stay active in Release.
+`ctest --test-dir build --output-on-failure` runs 13 tests in the default build (measured 2026-12-19: `100% tests passed out of 13`) (`test_quat`, `test_poe`, `test_safety`, `test_noalloc`, `test_replay`, `test_ik`, `test_rnea`, `test_cbf`, `test_guards_ext`, `test_rrt`, `test_gate_ext`, `neg_mix_quat_must_not_compile`, `kinguard_smoke`), and 14 with `-DKINGUARD_PYTHON=ON` (adds `test_bindings`; measured: `100% tests passed out of 14`). Plain `KG_CHECK` is used, so checks stay active in Release.
 
-Known skipped or unverified items: IK does not enforce joint limits and has no null-space term; 9 of 200 IK test targets did not converge; RNEA link inertias are placeholders; CBF uses a fixed 100-iteration Dykstra (not converged) and linearized floor rows, with a one-step check only (no between-sample guarantee); the zero-allocation test does not cover IK, RNEA or CBF; future timestamps (negative age) are not rejected, so a chunk stamped in the future passes the Stale check; the bench and replay hazards are synthetic; joint units are unconfirmed for all datasets; no SO-101 URDF or link lengths were found in the datasets, so the arm geometry is a placeholder; the floor guard checks joint axes 2 to 6 and the EE only; the svla degree-to-radian conversion is an assumption the data contradicts; koch and aloha robot identity was not checked; the old 58-miss partition was not recovered; no hardware was tested.
+## Python bindings
+
+Build the module into `build/python/kinguard*.so`, using a venv with pybind11 (the default build does not need it):
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install pybind11 pytest numpy
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKINGUARD_PYTHON=ON -DPython_EXECUTABLE=$PWD/.venv/bin/python
+cmake --build build -j && ctest --test-dir build --output-on-failure
+.venv/bin/python scripts/py_demo.py
+```
+
+Exposed: `fk(q)`, `ik(target, q0, q_min=None, q_max=None)`, `rnea(q, qd, qdd)`, `rrt_connect(start, goal, floor_z, q_min, q_max, ...)`, `Limits`, and `SafetyGate(limits).evaluate(q, chunk, t_stamp, now, last_heartbeat)`. The arm is the same nominal placeholder geometry, so the numbers carry the same caveats as the C++ side. `.venv/bin/python -m pytest -q tests/test_bindings.py` measured `9 passed`.
+
+Known skipped or unverified items: IK has no null-space term; 9 of 200 IK test targets did not converge; RNEA link inertias are placeholders; CBF uses a fixed 100-iteration Dykstra (not converged) and linearized floor rows, with a one-step check only (no between-sample guarantee); the zero-allocation test does not cover IK, RNEA or CBF; the bench and replay hazards are synthetic; joint units are unconfirmed for all datasets; no SO-101 URDF or link lengths were found in the datasets, so the arm geometry is a placeholder; the floor guard checks joint axes 2 to 6 and the EE only; the svla degree-to-radian conversion is an assumption the data contradicts; koch and aloha robot identity was not checked; the old 58-miss partition was not recovered; no hardware was tested.

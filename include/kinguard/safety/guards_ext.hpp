@@ -91,14 +91,28 @@ inline void chain_points(const PoeModel& m, const Vec6& q, ChainPts& out) noexce
   out[6] = (T * m.M).topRightCorner<3, 1>();
 }
 
-// Capsule self-collision margin over non-adjacent link pairs (adjacent links share a joint point).
-// Margin = min over pairs of (segment distance - (r_a + r_b)). Negative means the capsules overlap.
+// True if link a and link b have an endpoint in common (within 1e-9 m). NaN points compare false, so they are not skipped.
+inline bool shares_joint_point(const ChainPts& X, std::size_t a, std::size_t b) noexcept {
+  for (std::size_t i : {a, a + 1})
+    for (std::size_t j : {b, b + 1})
+      if ((X[i] - X[j]).squaredNorm() < 1e-18) return true;
+  return false;
+}
+
+// Capsule self-collision margin over link pairs that are not adjacent and share no joint point.
+// Adjacent links (a, a+1) are skipped. Links that share an axis point (placeholder wrist: X3 == X5) are rigidly
+// joined there and are skipped too; without that, they touch at distance 0 and every positive radius vetoes.
+// shortcut: a pair that touches at a point is excluded even if it is a real contact; upgrade to per-link radii
+//           at the joint when the geometry is calibrated.
+// Margin = min over checked pairs of (segment distance - (r_a + r_b)). Negative means the capsules overlap.
 inline double capsule_points_margin(const ChainPts& X, const Vec6& r) noexcept {
   if (!radii_ok(r)) return kNanMargin;
   double m = std::numeric_limits<double>::infinity();
   for (std::size_t a = 0; a < 6; ++a)
-    for (std::size_t b = a + 2; b < 6; ++b)
+    for (std::size_t b = a + 2; b < 6; ++b) {
+      if (shares_joint_point(X, a, b)) continue;
       m = fold_min(m, segment_distance(X[a], X[a + 1], X[b], X[b + 1]) - (r[a] + r[b]));
+    }
   return m;
 }
 

@@ -29,11 +29,11 @@ inline const std::array<LinkInertia, 6> kNominalArmLinks = {{
 }};
 
 template <std::size_t N>
-using JointVec = Eigen::Matrix<double, N, 1>;
+using NJointVec = Eigen::Matrix<double, N, 1>;
 
 template <std::size_t N>
-JointVec<N> rnea(const std::array<DhRow, N>& rows, const std::array<LinkInertia, N>& links, const JointVec<N>& q,
-                 const JointVec<N>& qd, const JointVec<N>& qdd, const Vec3& gravity) noexcept {
+NJointVec<N> rnea(const std::array<DhRow, N>& rows, const std::array<LinkInertia, N>& links, const NJointVec<N>& q,
+                 const NJointVec<N>& qd, const NJointVec<N>& qdd, const Vec3& gravity) noexcept {
   const Vec3 e3 = Vec3::UnitZ();
   std::array<Mat3, N> R;
   std::array<Vec3, N> P, w, wd, F, Nm;
@@ -60,7 +60,7 @@ JointVec<N> rnea(const std::array<DhRow, N>& rows, const std::array<LinkInertia,
     ap = ad;
   }
   // Backward pass: f, n are the wrench the parent applies on link k, about its origin, link-k coordinates.
-  JointVec<N> tau;
+  NJointVec<N> tau;
   std::array<Vec3, N> f, n;
   for (std::size_t k = N; k-- > 0;) {
     if (k + 1 < N) {
@@ -82,11 +82,11 @@ JointVec<N> rnea(const std::array<DhRow, N>& rows, const std::array<LinkInertia,
 // Mass matrix by unit-acceleration passes with zero velocity and gravity.
 template <std::size_t N>
 Eigen::Matrix<double, N, N> mass_matrix(const std::array<DhRow, N>& rows, const std::array<LinkInertia, N>& links,
-                                        const JointVec<N>& q) noexcept {
+                                        const NJointVec<N>& q) noexcept {
   Eigen::Matrix<double, N, N> M;
-  const JointVec<N> zero = JointVec<N>::Zero();
+  const NJointVec<N> zero = NJointVec<N>::Zero();
   for (std::size_t j = 0; j < N; ++j) {
-    JointVec<N> e = zero;
+    NJointVec<N> e = zero;
     e[static_cast<Eigen::Index>(j)] = 1.0;
     M.col(static_cast<Eigen::Index>(j)) = rnea<N>(rows, links, q, zero, e, Vec3::Zero());
   }
