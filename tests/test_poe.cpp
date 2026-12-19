@@ -51,12 +51,46 @@ static void test_poe_home_is_M() {
   std::puts("  FK(0) == M for both: ok");
 }
 
+// Absolute check against poses derived by hand from kNominalArmDh. Unlike the PoE-vs-DH comparison,
+// this does not share the DH table with the code under test in a way that could hide a geometry error.
+//   q = 0:            p = (0.116 + 0.135, -0.05, 0.10), R0 below.
+//   q1 = pi/2 only:   whole arm rotates about base z: p = Rz(pi/2) p0 = (0.05, 0.251, 0.10).
+//   q2 = pi/2 only:   arm folds about the -y axis through (0,0,0.10): p = (0, -0.05, 0.351).
+static void test_poe_hand_fk() {
+  Mat4 R0, R1, R2;
+  R0 << 1, 0, 0, 0.251,
+        0, 0, -1, -0.05,
+        0, 1, 0, 0.10,
+        0, 0, 0, 1;
+  R1 << 0, 0, 1, 0.05,
+        1, 0, 0, 0.251,
+        0, 1, 0, 0.10,
+        0, 0, 0, 1;
+  R2 << 0, -1, 0, 0.0,
+        0, 0, -1, -0.05,
+        1, 0, 0, 0.351,
+        0, 0, 0, 1;
+  const PoeModel m = nominal_arm_poe();
+  Vec6 q1 = Vec6::Zero(), q2 = Vec6::Zero();
+  q1[0] = kPi / 2;
+  q2[1] = kPi / 2;
+  const double tol = 1e-12;  // cos(pi/2) is ~6e-17, not 0
+  KG_CHECK((fk_poe(m, Vec6::Zero()) - R0).cwiseAbs().maxCoeff() < tol);
+  KG_CHECK((fk_dh(kNominalArmDh, Vec6::Zero()) - R0).cwiseAbs().maxCoeff() < tol);
+  KG_CHECK((fk_poe(m, q1) - R1).cwiseAbs().maxCoeff() < tol);
+  KG_CHECK((fk_dh(kNominalArmDh, q1) - R1).cwiseAbs().maxCoeff() < tol);
+  KG_CHECK((fk_poe(m, q2) - R2).cwiseAbs().maxCoeff() < tol);
+  KG_CHECK((fk_dh(kNominalArmDh, q2) - R2).cwiseAbs().maxCoeff() < tol);
+  std::puts("  PoE and DH FK vs hand-computed poses (q=0, q1=pi/2, q2=pi/2): ok");
+}
+
 int main() {
   std::puts("test_poe");
   test_se3_exp_translation();
   test_se3_exp_rotation_about_z();
   test_poe_home_is_M();
   test_poe_matches_dh();
+  test_poe_hand_fk();
   std::puts("test_poe: all passed");
   return 0;
 }

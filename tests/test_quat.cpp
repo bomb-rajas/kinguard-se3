@@ -89,6 +89,24 @@ static void test_so3_roundtrip() {
   std::puts("  SO3 exp/log round-trip incl. near 0 and near pi: ok");
 }
 
+// Near pi the axis comes from the symmetric part. Check against the known rotation vector and sign.
+static void test_so3_near_pi() {
+  std::mt19937_64 rng(13);
+  std::normal_distribution<double> N(0.0, 1.0);
+  const double deltas[] = {1e-3, 5e-4, 1e-4, 1e-6, 1e-8};
+  for (double d : deltas) {
+    for (int i = 0; i < 500; ++i) {
+      Vec3 axis(N(rng), N(rng), N(rng));
+      axis.normalize();
+      const Vec3 w = axis * (kPi - d);
+      const Vec3 L = so3_log(so3_exp(w));
+      KG_CHECK((L - w).norm() < 1e-12);
+      KG_CHECK(L.dot(w) > 0.0);
+    }
+  }
+  std::puts("  SO3 log near pi (delta 1e-3..1e-8): recovers rotation vector, sign correct: ok");
+}
+
 int main() {
   std::puts("test_quat");
   test_conversion_roundtrip();
@@ -96,6 +114,7 @@ int main() {
   test_multiply_composes_rotations();
   test_unit_quat_rejects();
   test_so3_roundtrip();
+  test_so3_near_pi();
   std::puts("test_quat: all passed");
   return 0;
 }

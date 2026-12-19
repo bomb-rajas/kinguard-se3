@@ -1,6 +1,7 @@
 #pragma once
 // Pre-execution safety gate for an action chunk. evaluate() performs no heap allocation.
 // Guardrails are free functions so each can be unit-tested alone.
+// NaN policy: every margin is violated unless it is >= 0, so a NaN margin is a violation.
 #include "kinguard/kinematics/poe.hpp"
 
 #include <algorithm>
@@ -17,6 +18,8 @@ inline constexpr std::size_t kArmDof = 6;      // the FK model in this slice is 
 inline constexpr std::size_t kMaxHorizon = 16;
 inline constexpr std::size_t kNumGuards = 7;
 
+// Joint vectors are 7 slots. Slots 0..5 are the arm. Slot 6 is padding for a future 7-DoF model:
+// it is finite-checked and passed through, but no clamp or FK reads it.
 using JointVec = Eigen::Matrix<double, kMaxDof, 1>;
 
 struct State {
@@ -31,7 +34,6 @@ struct Chunk {
 };
 
 struct Limits {
-  std::size_t dof = kArmDof;
   JointVec q_min = JointVec::Constant(-2.0);
   JointVec q_max = JointVec::Constant(2.0);
   JointVec v_max = JointVec::Constant(1.0);  // rad/s
@@ -51,6 +53,7 @@ struct Context {
 // VetoRecover = state itself is invalid (needs a recovery procedure, not a hold).
 enum class Verdict : std::uint8_t { Allow, Projected, VetoHold, VetoRecover };
 
+// NonFinite covers non-finite chunk/state values and invalid Limits (NaN, inf, or q_min > q_max).
 enum class Guard : std::uint8_t {
   NonFinite = 0,
   Embodiment,
@@ -66,16 +69,29 @@ constexpr std::uint32_t guard_bit(Guard g) noexcept { return 1u << static_cast<u
 struct GateVerdict {
   Verdict verdict = Verdict::Allow;
   std::uint32_t triggered = 0;                              // OR of guard_bit()
-  std::array<double, kNumGuards> margin{};                  // per Guard ordinal; < 0 means violated
+  std::array<double, kNumGuards> margin{};                  // per Guard ordinal; < 0 or NaN means violated
   Chunk projected{};                                        // chunk to execute if verdict <= Projected
 };
 
 inline bool finite_state(const State& s) noexcept { return s.q.allFinite(); }
 
+// Checks t_stamp and every slot, including slots beyond horizon: unused storage is not trusted,
+// so a non-finite value anywhere in the chunk fails closed.
 inline bool finite_chunk(const Chunk& c) noexcept {
   if (!std::isfinite(c.t_stamp)) return false;
-  for (std::size_t k = 0; k < c.horizon; ++k)
-    if (!c.q[k].allFinite()) return false;
+  for (const auto& q : c.q)
+    if (!q.allFinite()) return false;
+  return true;
+}
+
+inline bool limits_valid(const Limits& l) noexcept {
+  if (!(l.q_min.allFinite() && l.q_max.allFinite() && l.v_max.allFinite())) return false;
+  if (!(std::isfinite(l.dt) && std::isfinite(l.step_jump_max) && std::isfinite(l.floor_z) &&
+        std::isfinite(l.heartbeat_timeout)))
+    return false;
+  if (!(l.dt >= 0.0 && l.step_jump_max >= 0.0 && l.heartbeat_timeout >= 0.0)) return false;
+  for (std::size_t j = 0; j < kArmDof; ++j)
+    if (!(l.q_min[j] <= l.q_max[j] && l.v_max[j] >= 0.0)) return false;  // std::clamp needs lo <= hi
   return true;
 }
 
@@ -88,6 +104,13 @@ inline double stale_margin(const Limits& lim, const Context& ctx, const Chunk& c
   const double age_hb = ctx.now - ctx.last_heartbeat;
   const double age_chunk = ctx.now - c.t_stamp;
   return lim.heartbeat_timeout - std::max(age_hb, age_chunk);
+}
+
+// Minimum signed distance of the arm joints from their limit box. Negative means outside.
+inline double state_limit_margin(const Limits& lim, const JointVec& q) noexcept {
+  double m = std::numeric_limits<double>::infinity();
+  for (std::size_t j = 0; j < kArmDof; ++j) m = std::min({m, q[j] - lim.q_min[j], lim.q_max[j] - q[j]});
+  return m;
 }
 
 // Clamps every waypoint into [q_min, q_max] in place. Returns the minimum signed
@@ -131,15 +154,17 @@ inline double step_jump_margin(const Limits& lim, const JointVec& q_now, const C
 inline double floor_margin(const Limits& lim, const PoeModel& model, const Chunk& c) noexcept {
   double m = std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < c.horizon; ++k) {
-    const Mat4 T = fk_poe(model, c.q[k].head<kArmDof>());
-    m = std::min(m, T(2, 3) - lim.floor_z);
+    const double z = fk_poe(model, c.q[k].head<kArmDof>())(2, 3) - lim.floor_z;
+    // FK can overflow to NaN for huge finite joints. std::min would drop a NaN, so map it to a violation.
+    m = std::isnan(z) ? -std::numeric_limits<double>::infinity() : std::min(m, z);
   }
   return m;
 }
 
 class SafetyGate {
  public:
-  SafetyGate(const Limits& lim, const PoeModel& model) noexcept : lim_(lim), model_(model) {}
+  SafetyGate(const Limits& lim, const PoeModel& model) noexcept
+      : lim_(lim), model_(model), limits_ok_(limits_valid(lim)) {}
 
   GateVerdict evaluate(const State& s, const Chunk& c, const Context& ctx) const noexcept {
     GateVerdict out;
@@ -147,12 +172,18 @@ class SafetyGate {
     out.margin.fill(std::numeric_limits<double>::infinity());
     auto set = [&out](Guard g, double m, Verdict v) noexcept {
       out.margin[static_cast<std::size_t>(g)] = m;
-      if (m < 0.0) {
+      if (!(m >= 0.0)) {  // NaN counts as a violation
         out.triggered |= guard_bit(g);
         if (static_cast<std::uint8_t>(v) > static_cast<std::uint8_t>(out.verdict)) out.verdict = v;
       }
     };
 
+    // 0. Invalid limits: no guard can be evaluated meaningfully, so hold.
+    if (!limits_ok_) {
+      out.triggered |= guard_bit(Guard::NonFinite);
+      out.verdict = Verdict::VetoHold;
+      return out;
+    }
     // 1. NaN/Inf: FK on non-finite values is meaningless, so stop here.
     if (!finite_state(s)) {
       out.triggered |= guard_bit(Guard::NonFinite);
@@ -164,10 +195,22 @@ class SafetyGate {
       out.verdict = Verdict::VetoHold;
       return out;
     }
+    // Ages are undefined without finite clocks, so treat them as stale.
+    if (!std::isfinite(ctx.now) || !std::isfinite(ctx.last_heartbeat)) {
+      out.triggered |= guard_bit(Guard::Stale);
+      out.verdict = Verdict::VetoHold;
+      return out;
+    }
     // 2. Embodiment fingerprint (dof and horizon bounds).
     if (embodiment_mismatch(s, c)) {
       out.triggered |= guard_bit(Guard::Embodiment);
       out.verdict = Verdict::VetoRecover;
+      return out;
+    }
+    // 3. Projection cannot repair a state that is already outside the joint box.
+    const double sm = state_limit_margin(lim_, s.q);
+    if (!(sm >= 0.0)) {
+      set(Guard::Position, sm, Verdict::VetoRecover);
       return out;
     }
     // Remaining checks run regardless so the bitmask is complete.
@@ -175,6 +218,9 @@ class SafetyGate {
     set(Guard::StepJump, step_jump_margin(lim_, s.q, c), Verdict::VetoHold);
     set(Guard::Position, position_clamp(lim_, out.projected), Verdict::Projected);
     set(Guard::Velocity, velocity_clamp(lim_, s.q, out.projected), Verdict::Projected);
+    // Velocity clamp can leave a 1-ulp overshoot of the box. Re-clamp to close the projection.
+    // Its margin is deliberately not recorded, because it only reflects rounding.
+    position_clamp(lim_, out.projected);
     // Floor is checked on the projected chunk, i.e. what would actually execute.
     set(Guard::Floor, floor_margin(lim_, model_, out.projected), Verdict::VetoHold);
     return out;
@@ -183,6 +229,7 @@ class SafetyGate {
  private:
   Limits lim_;
   PoeModel model_;
+  bool limits_ok_;
 };
 
 }  // namespace kinguard
