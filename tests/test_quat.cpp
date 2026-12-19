@@ -1,0 +1,101 @@
+#include "kinguard/math/quat.hpp"
+#include "check.hpp"
+
+#include <cstdio>
+#include <random>
+#include <type_traits>
+
+using namespace kinguard;
+
+// Compile-time: the two quaternion types must not convert in either direction.
+static_assert(!std::is_convertible_v<QuatWxyz, QuatXyzw>);
+static_assert(!std::is_convertible_v<QuatXyzw, QuatWxyz>);
+static_assert(!std::is_constructible_v<QuatXyzw, QuatWxyz>);
+static_assert(!std::is_constructible_v<QuatWxyz, QuatXyzw>);
+static_assert(!std::is_assignable_v<QuatWxyz&, QuatXyzw>);
+static_assert(!std::is_assignable_v<QuatXyzw&, QuatWxyz>);
+
+static bool near(double a, double b, double tol) { return std::abs(a - b) <= tol; }
+static bool near_mat(const Mat3& a, const Mat3& b, double tol) { return (a - b).cwiseAbs().maxCoeff() <= tol; }
+
+static void test_conversion_roundtrip() {
+  const auto q = QuatWxyz::from_wxyz(0.5, -0.5, 0.5, 0.5);
+  const auto xyzw = to_xyzw(q);
+  KG_CHECK(xyzw.has_value());
+  KG_CHECK(xyzw->x() == -0.5 && xyzw->y() == 0.5 && xyzw->z() == 0.5 && xyzw->w() == 0.5);
+  const auto back = to_wxyz(*xyzw);
+  KG_CHECK(back.has_value());
+  KG_CHECK(back->w() == q.w() && back->x() == q.x() && back->y() == q.y() && back->z() == q.z());
+  const auto bad = to_xyzw(QuatWxyz::from_wxyz(NAN, 0, 0, 0));
+  KG_CHECK(!bad.has_value());
+  std::puts("  conversion round-trip + non-finite rejection: ok");
+}
+
+static void test_rotate_both_types() {
+  std::mt19937_64 rng(7);
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  for (int i = 0; i < 1000; ++i) {
+    const auto a = UnitQuat::make(QuatWxyz::from_wxyz(U(rng), U(rng), U(rng), U(rng)));
+    KG_CHECK(a.has_value());
+    const Vec3 v(U(rng), U(rng), U(rng));
+    const Vec3 r1 = rotate(a->quat(), v);
+    const auto xyzw = to_xyzw(a->quat());
+    KG_CHECK(xyzw.has_value());
+    const Vec3 r2 = rotate(*xyzw, v);
+    KG_CHECK((r1 - r2).norm() < 1e-12);
+    KG_CHECK((a->rotate(v) - r1).norm() < 1e-12);
+    KG_CHECK(near(r1.norm(), v.norm(), 1e-12));                       // rotation preserves length
+    KG_CHECK((a->matrix() * v - r1).norm() < 1e-12);                  // matrix agrees with quaternion
+  }
+  std::puts("  rotate via QuatWxyz == via QuatXyzw == UnitQuat == matrix (1000 random): ok");
+}
+
+static void test_multiply_composes_rotations() {
+  const auto a = *UnitQuat::make(QuatWxyz::from_wxyz(0.3, 0.1, -0.7, 0.2));
+  const auto b = *UnitQuat::make(QuatWxyz::from_wxyz(-0.4, 0.8, 0.1, 0.3));
+  const Vec3 v(0.2, -1.0, 0.5);
+  const Vec3 lhs = rotate(a.quat() * b.quat(), v);
+  const Vec3 rhs = a.rotate(b.rotate(v));
+  KG_CHECK((lhs - rhs).norm() < 1e-12);
+  std::puts("  Hamilton product composes rotations: ok");
+}
+
+static void test_unit_quat_rejects() {
+  KG_CHECK(!UnitQuat::make(QuatWxyz::from_wxyz(0, 0, 0, 0)).has_value());
+  KG_CHECK(!UnitQuat::make(QuatWxyz::from_wxyz(NAN, 0, 0, 1)).has_value());
+  KG_CHECK(!UnitQuat::make(QuatWxyz::from_wxyz(INFINITY, 0, 0, 1)).has_value());
+  const auto u = UnitQuat::make(QuatWxyz::from_wxyz(2, 0, 0, 0));
+  KG_CHECK(u.has_value() && near(u->quat().w(), 1.0, 1e-15));
+  std::puts("  UnitQuat rejects zero/NaN/Inf and normalizes: ok");
+}
+
+static void test_so3_roundtrip() {
+  std::mt19937_64 rng(11);
+  std::normal_distribution<double> N(0.0, 1.0);
+  const double angles[] = {1e-9, 1e-4, 1e-2, 0.5, 2.0, 3.0, kPi - 1e-6, kPi};
+  for (double ang : angles) {
+    for (int i = 0; i < 200; ++i) {
+      Vec3 axis(N(rng), N(rng), N(rng));
+      axis.normalize();
+      const Mat3 R = so3_exp(axis * ang);
+      const Mat3 R2 = so3_exp(so3_log(R));
+      KG_CHECK(near_mat(R, R2, 1e-9));
+      KG_CHECK(so3_log(R).norm() <= kPi + 1e-12);
+    }
+  }
+  // vee(hat(w)) == w
+  const Vec3 w(0.1, -0.2, 0.3);
+  KG_CHECK((vee(hat(w)) - w).norm() < 1e-15);
+  std::puts("  SO3 exp/log round-trip incl. near 0 and near pi: ok");
+}
+
+int main() {
+  std::puts("test_quat");
+  test_conversion_roundtrip();
+  test_rotate_both_types();
+  test_multiply_composes_rotations();
+  test_unit_quat_rejects();
+  test_so3_roundtrip();
+  std::puts("test_quat: all passed");
+  return 0;
+}

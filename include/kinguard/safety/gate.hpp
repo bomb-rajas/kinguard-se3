@@ -1,0 +1,188 @@
+#pragma once
+// Pre-execution safety gate for an action chunk. evaluate() performs no heap allocation.
+// Guardrails are free functions so each can be unit-tested alone.
+#include "kinguard/kinematics/poe.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace kinguard {
+
+inline constexpr std::size_t kMaxDof = 7;
+inline constexpr std::size_t kArmDof = 6;      // the FK model in this slice is 6-DoF
+inline constexpr std::size_t kMaxHorizon = 16;
+inline constexpr std::size_t kNumGuards = 7;
+
+using JointVec = Eigen::Matrix<double, kMaxDof, 1>;
+
+struct State {
+  std::size_t dof = kArmDof;
+  JointVec q = JointVec::Zero();
+};
+
+struct Chunk {
+  std::size_t horizon = 0;
+  double t_stamp = 0.0;  // seconds, same clock as Context::now
+  std::array<JointVec, kMaxHorizon> q{};
+};
+
+struct Limits {
+  std::size_t dof = kArmDof;
+  JointVec q_min = JointVec::Constant(-2.0);
+  JointVec q_max = JointVec::Constant(2.0);
+  JointVec v_max = JointVec::Constant(1.0);  // rad/s
+  double dt = 0.02;                          // control period, s
+  double step_jump_max = 0.3;                // rad, inf-norm of q_cmd[0] - q_now
+  double floor_z = 0.0;                      // m, EE origin must stay above this
+  double heartbeat_timeout = 0.2;            // s
+};
+
+struct Context {
+  double now = 0.0;
+  double last_heartbeat = 0.0;
+};
+
+// Severity order: Allow < Projected < VetoHold < VetoRecover.
+// Projected = chunk was clamped and may be executed; Veto* = do not execute.
+// VetoRecover = state itself is invalid (needs a recovery procedure, not a hold).
+enum class Verdict : std::uint8_t { Allow, Projected, VetoHold, VetoRecover };
+
+enum class Guard : std::uint8_t {
+  NonFinite = 0,
+  Embodiment,
+  Stale,
+  Position,
+  Velocity,
+  StepJump,
+  Floor,
+};
+
+constexpr std::uint32_t guard_bit(Guard g) noexcept { return 1u << static_cast<unsigned>(g); }
+
+struct GateVerdict {
+  Verdict verdict = Verdict::Allow;
+  std::uint32_t triggered = 0;                              // OR of guard_bit()
+  std::array<double, kNumGuards> margin{};                  // per Guard ordinal; < 0 means violated
+  Chunk projected{};                                        // chunk to execute if verdict <= Projected
+};
+
+inline bool finite_state(const State& s) noexcept { return s.q.allFinite(); }
+
+inline bool finite_chunk(const Chunk& c) noexcept {
+  if (!std::isfinite(c.t_stamp)) return false;
+  for (std::size_t k = 0; k < c.horizon; ++k)
+    if (!c.q[k].allFinite()) return false;
+  return true;
+}
+
+inline bool embodiment_mismatch(const State& s, const Chunk& c) noexcept {
+  return s.dof != kArmDof || c.horizon == 0 || c.horizon > kMaxHorizon;
+}
+
+// Returns margin = timeout - age. Stale if < 0.
+inline double stale_margin(const Limits& lim, const Context& ctx, const Chunk& c) noexcept {
+  const double age_hb = ctx.now - ctx.last_heartbeat;
+  const double age_chunk = ctx.now - c.t_stamp;
+  return lim.heartbeat_timeout - std::max(age_hb, age_chunk);
+}
+
+// Clamps every waypoint into [q_min, q_max] in place. Returns the minimum signed
+// margin measured before clamping (negative means at least one clamp happened).
+inline double position_clamp(const Limits& lim, Chunk& c) noexcept {
+  double m = std::numeric_limits<double>::infinity();
+  for (std::size_t k = 0; k < c.horizon; ++k) {
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+      const double lo = c.q[k][j] - lim.q_min[j];
+      const double hi = lim.q_max[j] - c.q[k][j];
+      m = std::min({m, lo, hi});
+      c.q[k][j] = std::clamp(c.q[k][j], lim.q_min[j], lim.q_max[j]);
+    }
+  }
+  return m;
+}
+
+// Limits each per-step joint delta to v_max*dt, walking forward from q_now.
+// Returns the minimum signed margin (v_max*dt - |delta|) before clamping.
+inline double velocity_clamp(const Limits& lim, const JointVec& q_now, Chunk& c) noexcept {
+  double m = std::numeric_limits<double>::infinity();
+  JointVec prev = q_now;
+  for (std::size_t k = 0; k < c.horizon; ++k) {
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+      const double lim_j = lim.v_max[j] * lim.dt;
+      const double delta = c.q[k][j] - prev[j];
+      m = std::min(m, lim_j - std::abs(delta));
+      c.q[k][j] = prev[j] + std::clamp(delta, -lim_j, lim_j);
+    }
+    prev = c.q[k];
+  }
+  return m;
+}
+
+// Margin = step_jump_max - |q_cmd[0] - q_now|_inf. Negative means teleport.
+inline double step_jump_margin(const Limits& lim, const JointVec& q_now, const Chunk& c) noexcept {
+  return lim.step_jump_max - (c.q[0].head<kArmDof>() - q_now.head<kArmDof>()).cwiseAbs().maxCoeff();
+}
+
+// Minimum over waypoints of (EE origin z - floor_z). Negative means table dive.
+inline double floor_margin(const Limits& lim, const PoeModel& model, const Chunk& c) noexcept {
+  double m = std::numeric_limits<double>::infinity();
+  for (std::size_t k = 0; k < c.horizon; ++k) {
+    const Mat4 T = fk_poe(model, c.q[k].head<kArmDof>());
+    m = std::min(m, T(2, 3) - lim.floor_z);
+  }
+  return m;
+}
+
+class SafetyGate {
+ public:
+  SafetyGate(const Limits& lim, const PoeModel& model) noexcept : lim_(lim), model_(model) {}
+
+  GateVerdict evaluate(const State& s, const Chunk& c, const Context& ctx) const noexcept {
+    GateVerdict out;
+    out.projected = c;
+    out.margin.fill(std::numeric_limits<double>::infinity());
+    auto set = [&out](Guard g, double m, Verdict v) noexcept {
+      out.margin[static_cast<std::size_t>(g)] = m;
+      if (m < 0.0) {
+        out.triggered |= guard_bit(g);
+        if (static_cast<std::uint8_t>(v) > static_cast<std::uint8_t>(out.verdict)) out.verdict = v;
+      }
+    };
+
+    // 1. NaN/Inf: FK on non-finite values is meaningless, so stop here.
+    if (!finite_state(s)) {
+      out.triggered |= guard_bit(Guard::NonFinite);
+      out.verdict = Verdict::VetoRecover;
+      return out;
+    }
+    if (!finite_chunk(c)) {
+      out.triggered |= guard_bit(Guard::NonFinite);
+      out.verdict = Verdict::VetoHold;
+      return out;
+    }
+    // 2. Embodiment fingerprint (dof and horizon bounds).
+    if (embodiment_mismatch(s, c)) {
+      out.triggered |= guard_bit(Guard::Embodiment);
+      out.verdict = Verdict::VetoRecover;
+      return out;
+    }
+    // Remaining checks run regardless so the bitmask is complete.
+    set(Guard::Stale, stale_margin(lim_, ctx, c), Verdict::VetoHold);
+    set(Guard::StepJump, step_jump_margin(lim_, s.q, c), Verdict::VetoHold);
+    set(Guard::Position, position_clamp(lim_, out.projected), Verdict::Projected);
+    set(Guard::Velocity, velocity_clamp(lim_, s.q, out.projected), Verdict::Projected);
+    // Floor is checked on the projected chunk, i.e. what would actually execute.
+    set(Guard::Floor, floor_margin(lim_, model_, out.projected), Verdict::VetoHold);
+    return out;
+  }
+
+ private:
+  Limits lim_;
+  PoeModel model_;
+};
+
+}  // namespace kinguard
