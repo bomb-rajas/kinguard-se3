@@ -40,6 +40,8 @@ kg_add_test(test_quat tests/test_quat.cpp)
 kg_add_test(test_poe tests/test_poe.cpp)
 kg_add_test(test_safety tests/test_safety.cpp)
 kg_add_test(test_noalloc tests/test_noalloc.cpp)
+kg_add_test(test_replay tests/test_replay.cpp)
+target_include_directories(test_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
 # Must fail to compile: mixing QuatWxyz and QuatXyzw is a type error.
 add_executable(neg_mix_quat EXCLUDE_FROM_ALL tests/negative/mix_quat.cpp)
@@ -53,3 +55,7 @@ target_link_libraries(kinguard_smoke PRIVATE kinguard::kinguard)
 target_compile_options(kinguard_smoke PRIVATE ${KG_WARN_FLAGS})
 target_compile_definitions(kinguard_smoke PRIVATE "KG_BUILD_FLAGS=\"${KG_BUILD_FLAGS}\"")
 add_test(NAME kinguard_smoke COMMAND kinguard_smoke)
+
+add_executable(kinguard_replay bench/replay.cpp)
+target_link_libraries(kinguard_replay PRIVATE kinguard::kinguard)
+target_compile_options(kinguard_replay PRIVATE ${KG_WARN_FLAGS})
